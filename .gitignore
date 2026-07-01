@@ -1,0 +1,6 @@
+# Local ECU log files (keep private)
+*.msl
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db

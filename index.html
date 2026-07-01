@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ECU Log Viewer (.msl)</title>
+<style>
+  :root {
+    --bg: #0f1216;
+    --panel: #171b22;
+    --panel-2: #1e242d;
+    --border: #2a323d;
+    --text: #d7dde5;
+    --muted: #8b96a5;
+    --accent: #4aa8ff;
+    --accent-2: #2b6fb0;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex: none;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header .meta { font-size: 12px; color: var(--muted); }
+  .spacer { flex: 1; }
+  button, label.filebtn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button:hover, label.filebtn:hover { border-color: var(--accent-2); }
+  label.filebtn.primary { background: var(--accent-2); border-color: var(--accent); }
+  input[type=file] { display: none; }
+
+  main { flex: 1; display: flex; min-height: 0; }
+
+  /* Left: parameter selector */
+  #sidebar {
+    width: 260px; flex: none;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  #sidebar .side-head { padding: 10px; border-bottom: 1px solid var(--border); }
+  #search { width: 100%; padding: 6px 8px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 13px; }
+  .side-actions { display: flex; gap: 6px; margin-top: 8px; }
+  .side-actions button { flex: 1; padding: 4px 6px; font-size: 12px; }
+  #paramList { overflow-y: auto; flex: 1; padding: 4px 0; }
+  .param {
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 10px; font-size: 13px; cursor: pointer; user-select: none;
+  }
+  .param:hover { background: var(--panel-2); }
+  .param input { accent-color: var(--accent); }
+  .swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; background: #444; }
+  .param .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .param .unit { color: var(--muted); font-size: 11px; }
+
+  /* Center: chart */
+  #center { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #chartWrap { flex: 1; position: relative; min-height: 0; }
+  #chart { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+  #hint {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 15px; text-align: center; pointer-events: none; padding: 24px;
+  }
+  #chartHelp { padding: 6px 12px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel); flex: none; }
+
+  /* Right: values at cursor */
+  #readout {
+    width: 280px; flex: none; background: var(--panel);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+  }
+  #readout .ro-head { padding: 10px; border-bottom: 1px solid var(--border); }
+  #readout .ro-time { font-size: 13px; color: var(--muted); }
+  #readout .ro-time b { color: var(--accent); font-variant-numeric: tabular-nums; }
+  #roState { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  #valueList { overflow-y: auto; flex: 1; }
+  .vrow { display: flex; align-items: center; gap: 8px; padding: 3px 10px; font-size: 12px; border-bottom: 1px solid rgba(255,255,255,.03); }
+  .vrow.sel { background: var(--panel-2); }
+  .vrow .vname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .vrow.sel .vname { color: var(--text); }
+  .vrow .vval { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .vrow .vunit { color: var(--muted); width: 34px; text-align: left; font-size: 11px; }
+
+  #drop {
+    position: fixed; inset: 0; background: rgba(15,18,22,.85); border: 3px dashed var(--accent);
+    display: none; align-items: center; justify-content: center; font-size: 22px; color: var(--accent); z-index: 50;
+  }
+  #drop.on { display: flex; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ECU Log Viewer</h1>
+  <span class="meta" id="fileMeta">No file loaded</span>
+  <div class="spacer"></div>
+  <button id="resetZoom" title="Reset chart zoom/pan">Reset zoom</button>
+  <label class="filebtn primary">Open .msl file
+    <input type="file" id="fileInput" accept=".msl,.csv,.txt">
+  </label>
+</header>
+
+<main>
+  <aside id="sidebar">
+    <div class="side-head">
+      <input type="text" id="search" placeholder="Filter parameters…" autocomplete="off">
+      <div class="side-actions">
+        <button id="selNone">Clear</button>
+        <button id="selAll">All</button>
+      </div>
+    </div>
+    <div id="paramList"></div>
+  </aside>
+
+  <section id="center">
+    <div id="chartWrap">
+      <canvas id="chart"></canvas>
+      <div id="hint">Open a MegaSquirt / TunerStudio <b>.msl</b> log to begin,<br>or drag &amp; drop the file anywhere.</div>
+    </div>
+    <div id="chartHelp">
+      Move mouse over chart to read values · <b>Click</b> to pin a time · Scroll to zoom time axis · Drag to pan · Series are auto-scaled to fill height (actual values shown at right)
+    </div>
+  </section>
+
+  <aside id="readout">
+    <div class="ro-head">
+      <div class="ro-time">Time: <b id="roTime">—</b> s</div>
+      <div id="roState">Hover the chart</div>
+    </div>
+    <div id="valueList"></div>
+  </aside>
+</main>
+
+<div id="drop">Drop .msl log file to load</div>
+
+<script>
+"use strict";
+
+// ---------- State ----------
+let DATA = null; // { time:[], cols:[{name,unit,values,min,max,color,selected}], n }
+let view = { x0: 0, x1: 1 };      // visible time window
+let pinned = null;                 // pinned time (s) or null
+let hoverTime = null;              // current hover time (s)
+
+const el = (id) => document.getElementById(id);
+const chart = el('chart');
+const ctx = chart.getContext('2d');
+
+// ---------- Color palette ----------
+function makeColor(i, total) {
+  const hue = (i * 137.508) % 360;          // golden-angle spread
+  const sat = 65 + (i % 3) * 8;
+  const light = 58 + (i % 2) * 6;
+  return `hsl(${hue.toFixed(1)}, ${sat}%, ${light}%)`;
+}
+
+// ---------- Parsing ----------
+function parseMSL(text) {
+  // Normalize newlines, drop trailing blank lines
+  const rawLines = text.split(/\r\n|\r|\n/);
+  // Metadata lines are wrapped in quotes; find first non-quoted, tabbed line = header
+  let idx = 0;
+  while (idx < rawLines.length) {
+    const l = rawLines[idx];
+    if (l.trim() === '') { idx++; continue; }
+    if (l.trim().startsWith('"')) { idx++; continue; } // metadata
+    break;
+  }
+  const headerLine = rawLines[idx];
+  const unitLine = rawLines[idx + 1] || '';
+  const dataStart = idx + 2;
+
+  const names = headerLine.split('\t').map(s => s.trim());
+  // Units: sanitize UTF-8 replacement char (degree symbol) etc.
+  const units = unitLine.split('\t').map(s => s.replace(/�/g, '°').trim());
+
+  const nCols = names.length;
+  const time = [];
+  const colValues = Array.from({ length: nCols }, () => []);
+
+  for (let li = dataStart; li < rawLines.length; li++) {
+    const line = rawLines[li];
+    if (line === '' || line.trim() === '') continue;
+    const parts = line.split('\t');
+    if (parts.length < 2) continue;
+    const t = parseFloat(parts[0]);
+    if (!isFinite(t)) continue;
+    time.push(t);
+    for (let c = 0; c < nCols; c++) {
+      const v = parseFloat(parts[c]);
+      colValues[c].push(isFinite(v) ? v : NaN);
+    }
+  }
+
+  const n = time.length;
+  if (n === 0) throw new Error('No data rows found in file.');
+
+  // Build column metadata (skip col 0 = Time, used as X axis)
+  const cols = [];
+  for (let c = 1; c < nCols; c++) {
+    const vals = colValues[c];
+    let min = Infinity, max = -Infinity, hasData = false;
+    for (let i = 0; i < n; i++) {
+      const v = vals[i];
+      if (isFinite(v)) { hasData = true; if (v < min) min = v; if (v > max) max = v; }
+    }
+    if (!hasData) { min = 0; max = 1; }
+    cols.push({
+      name: names[c] || `Col ${c}`,
+      unit: units[c] || '',
+      values: vals,
+      min, max,
+      selected: false,
+      color: '#888',
+    });
+  }
+  // Assign colors
+  cols.forEach((col, i) => { col.color = makeColor(i, cols.length); });
+
+  return { time, cols, n, xmin: time[0], xmax: time[n - 1] };
+}
+
+// ---------- Time -> index (binary search on sorted time) ----------
+function indexAtTime(t) {
+  const time = DATA.time;
+  let lo = 0, hi = time.length - 1;
+  if (t <= time[lo]) return lo;
+  if (t >= time[hi]) return hi;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (time[mid] < t) lo = mid + 1; else hi = mid - 1;
+  }
+  // lo is first >= t; pick nearest of lo, lo-1
+  const a = Math.max(0, lo - 1), b = Math.min(time.length - 1, lo);
+  return (Math.abs(time[a] - t) <= Math.abs(time[b] - t)) ? a : b;
+}
+
+// ---------- Layout ----------
+const PAD = { left: 52, right: 12, top: 14, bottom: 26 };
+let plot = { x: 0, y: 0, w: 0, h: 0 };
+
+function resizeCanvas() {
+  const wrap = el('chartWrap');
+  const dpr = window.devicePixelRatio || 1;
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  chart.width = Math.round(w * dpr);
+  chart.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  plot.x = PAD.left; plot.y = PAD.top;
+  plot.w = Math.max(10, w - PAD.left - PAD.right);
+  plot.h = Math.max(10, h - PAD.top - PAD.bottom);
+  draw();
+}
+
+function tToX(t) { return plot.x + (t - view.x0) / (view.x1 - view.x0) * plot.w; }
+function xToT(x) { return view.x0 + (x - plot.x) / plot.w * (view.x1 - view.x0); }
+function normY(col, v) {
+  const span = (col.max - col.min) || 1;
+  const f = (v - col.min) / span;                 // 0..1
+  return plot.y + plot.h - f * plot.h;            // invert (0 at bottom)
+}
+
+// ---------- Drawing ----------
+function niceStep(range, target) {
+  const raw = range / target;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  let step;
+  if (norm < 1.5) step = 1; else if (norm < 3) step = 2; else if (norm < 7) step = 5; else step = 10;
+  return step * mag;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, chart.width, chart.height);
+  if (!DATA) return;
+
+  const { x, y, w, h } = plot;
+
+  // Grid
+  ctx.strokeStyle = '#232a33';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#6b7686';
+  ctx.font = '11px -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+
+  // X (time) gridlines
+  const trange = view.x1 - view.x0;
+  const xstep = niceStep(trange, 8);
+  const xStart = Math.ceil(view.x0 / xstep) * xstep;
+  for (let t = xStart; t <= view.x1; t += xstep) {
+    const px = tToX(t);
+    ctx.beginPath(); ctx.moveTo(px, y); ctx.lineTo(px, y + h); ctx.stroke();
+    ctx.fillText(t.toFixed(trange < 5 ? 2 : (trange < 40 ? 1 : 0)) + 's', px, y + h + 5);
+  }
+
+  // Horizontal reference lines (normalized 0/25/50/75/100%)
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let f = 0; f <= 1.0001; f += 0.25) {
+    const py = y + h - f * h;
+    ctx.beginPath(); ctx.moveTo(x, py); ctx.lineTo(x + w, py); ctx.stroke();
+    ctx.fillText((f * 100).toFixed(0) + '%', x - 6, py);
+  }
+
+  // Series
+  const time = DATA.time;
+  const i0 = Math.max(0, indexAtTime(view.x0) - 1);
+  const i1 = Math.min(time.length - 1, indexAtTime(view.x1) + 1);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+
+  for (const col of DATA.cols) {
+    if (!col.selected) continue;
+    ctx.strokeStyle = col.color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    let started = false;
+    for (let i = i0; i <= i1; i++) {
+      const v = col.values[i];
+      if (!isFinite(v)) { started = false; continue; }
+      const px = tToX(time[i]);
+      const py = normY(col, v);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Cursor / pin line
+  const ct = (pinned != null) ? pinned : hoverTime;
+  if (ct != null && ct >= view.x0 && ct <= view.x1) {
+    const px = tToX(ct);
+    ctx.strokeStyle = (pinned != null) ? '#ffcf4a' : '#7fd0ff';
+    ctx.lineWidth = 1;
+    ctx.setLineDash(pinned != null ? [] : [4, 3]);
+    ctx.beginPath(); ctx.moveTo(px, y); ctx.lineTo(px, y + h); ctx.stroke();
+    ctx.setLineDash([]);
+    // dots on each selected series
+    const idx = indexAtTime(ct);
+    for (const col of DATA.cols) {
+      if (!col.selected) continue;
+      const v = col.values[idx];
+      if (!isFinite(v)) continue;
+      const py = normY(col, v);
+      ctx.fillStyle = col.color;
+      ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
+// ---------- Readout panel ----------
+function buildValueList() {
+  const list = el('valueList');
+  list.innerHTML = '';
+  DATA.cols.forEach((col, i) => {
+    const row = document.createElement('div');
+    row.className = 'vrow' + (col.selected ? ' sel' : '');
+    row.dataset.i = i;
+    row.innerHTML = `<span class="swatch" style="background:${col.selected ? col.color : '#3a424d'}"></span>
+      <span class="vname">${escapeHtml(col.name)}</span>
+      <span class="vval">—</span>
+      <span class="vunit">${escapeHtml(col.unit)}</span>`;
+    list.appendChild(row);
+  });
+}
+
+function updateReadout() {
+  if (!DATA) return;
+  const ct = (pinned != null) ? pinned : hoverTime;
+  const stateEl = el('roState');
+  if (ct == null) {
+    el('roTime').textContent = '—';
+    stateEl.textContent = 'Hover the chart';
+    document.querySelectorAll('#valueList .vval').forEach(e => e.textContent = '—');
+    return;
+  }
+  const idx = indexAtTime(ct);
+  el('roTime').textContent = DATA.time[idx].toFixed(3);
+  stateEl.textContent = (pinned != null)
+    ? 'Pinned (click chart to move / same spot to unpin)'
+    : 'Live — click to pin';
+  document.querySelectorAll('#valueList .vrow').forEach(row => {
+    const col = DATA.cols[+row.dataset.i];
+    const v = col.values[idx];
+    const vEl = row.querySelector('.vval');
+    if (!isFinite(v)) { vEl.textContent = '—'; return; }
+    vEl.textContent = formatVal(v);
+    vEl.style.color = col.selected ? col.color : 'var(--text)';
+  });
+}
+
+function formatVal(v) {
+  const a = Math.abs(v);
+  if (a === 0) return '0';
+  if (a >= 1000) return v.toFixed(0);
+  if (a >= 100) return v.toFixed(1);
+  if (a >= 1) return v.toFixed(2);
+  return v.toFixed(3);
+}
+
+// ---------- Parameter list (sidebar) ----------
+function buildParamList() {
+  const wrap = el('paramList');
+  wrap.innerHTML = '';
+  const filter = el('search').value.trim().toLowerCase();
+  DATA.cols.forEach((col, i) => {
+    if (filter && !col.name.toLowerCase().includes(filter)) return;
+    const row = document.createElement('label');
+    row.className = 'param';
+    row.innerHTML = `<input type="checkbox" ${col.selected ? 'checked' : ''} data-i="${i}">
+      <span class="swatch" style="background:${col.selected ? col.color : '#3a424d'}"></span>
+      <span class="name">${escapeHtml(col.name)}</span>
+      <span class="unit">${escapeHtml(col.unit)}</span>`;
+    const cb = row.querySelector('input');
+    cb.addEventListener('change', () => {
+      col.selected = cb.checked;
+      row.querySelector('.swatch').style.background = col.selected ? col.color : '#3a424d';
+      refreshSelectionUI();
+      draw();
+    });
+    wrap.appendChild(row);
+  });
+}
+
+function refreshSelectionUI() {
+  // update readout row highlight + swatches
+  document.querySelectorAll('#valueList .vrow').forEach(row => {
+    const col = DATA.cols[+row.dataset.i];
+    row.classList.toggle('sel', col.selected);
+    row.querySelector('.swatch').style.background = col.selected ? col.color : '#3a424d';
+  });
+  updateReadout();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+// ---------- File loading ----------
+function loadText(text, filename) {
+  try {
+    DATA = parseMSL(text);
+  } catch (e) {
+    alert('Could not parse log file: ' + e.message);
+    return;
+  }
+  view.x0 = DATA.xmin; view.x1 = DATA.xmax;
+  pinned = null; hoverTime = null;
+
+  // default selection: a few common channels if present
+  const defaults = ['RPM', 'MAP', 'AFR', 'TPS', 'CLT'];
+  let anyDefault = false;
+  DATA.cols.forEach(c => {
+    if (defaults.includes(c.name)) { c.selected = true; anyDefault = true; }
+  });
+  if (!anyDefault && DATA.cols.length) DATA.cols[0].selected = true;
+
+  el('hint').style.display = 'none';
+  el('fileMeta').textContent = `${filename} — ${DATA.n.toLocaleString()} samples, ${DATA.cols.length} parameters, ${(DATA.xmax - DATA.xmin).toFixed(1)}s`;
+  el('search').value = '';
+  buildParamList();
+  buildValueList();
+  refreshSelectionUI();
+  resizeCanvas();
+}
+
+function handleFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => loadText(reader.result, file.name);
+  reader.onerror = () => alert('Failed to read file.');
+  reader.readAsText(file);
+}
+
+// ---------- Events ----------
+el('fileInput').addEventListener('change', e => {
+  if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
+});
+el('search').addEventListener('input', buildParamList);
+el('selAll').addEventListener('click', () => {
+  if (!DATA) return;
+  const filter = el('search').value.trim().toLowerCase();
+  DATA.cols.forEach(c => { if (!filter || c.name.toLowerCase().includes(filter)) c.selected = true; });
+  buildParamList(); refreshSelectionUI(); draw();
+});
+el('selNone').addEventListener('click', () => {
+  if (!DATA) return;
+  DATA.cols.forEach(c => c.selected = false);
+  buildParamList(); refreshSelectionUI(); draw();
+});
+el('resetZoom').addEventListener('click', () => {
+  if (!DATA) return;
+  view.x0 = DATA.xmin; view.x1 = DATA.xmax; draw();
+});
+
+// Chart mouse interaction
+let dragging = false, dragStartX = 0, dragMoved = false, viewAtDragStart = null;
+
+chart.addEventListener('mousemove', e => {
+  if (!DATA) return;
+  const rect = chart.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  if (dragging) {
+    if (Math.abs(mx - dragStartX) > 3) dragMoved = true;
+    const dt = (dragStartX - mx) / plot.w * (viewAtDragStart.x1 - viewAtDragStart.x0);
+    let nx0 = viewAtDragStart.x0 + dt, nx1 = viewAtDragStart.x1 + dt;
+    // clamp to data range
+    if (nx0 < DATA.xmin) { nx1 += DATA.xmin - nx0; nx0 = DATA.xmin; }
+    if (nx1 > DATA.xmax) { nx0 -= nx1 - DATA.xmax; nx1 = DATA.xmax; }
+    view.x0 = Math.max(DATA.xmin, nx0); view.x1 = Math.min(DATA.xmax, nx1);
+    draw();
+    return;
+  }
+  hoverTime = xToT(mx);
+  if (hoverTime < view.x0) hoverTime = view.x0;
+  if (hoverTime > view.x1) hoverTime = view.x1;
+  draw(); updateReadout();
+});
+
+chart.addEventListener('mouseleave', () => {
+  if (dragging) return;
+  hoverTime = null; draw(); updateReadout();
+});
+
+chart.addEventListener('mousedown', e => {
+  if (!DATA) return;
+  dragging = true; dragMoved = false;
+  const rect = chart.getBoundingClientRect();
+  dragStartX = e.clientX - rect.left;
+  viewAtDragStart = { x0: view.x0, x1: view.x1 };
+  chart.style.cursor = 'grabbing';
+});
+
+window.addEventListener('mouseup', e => {
+  if (!dragging) return;
+  dragging = false;
+  chart.style.cursor = 'crosshair';
+  if (!dragMoved && DATA) {
+    // treat as click -> pin/unpin time
+    const rect = chart.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const t = Math.min(view.x1, Math.max(view.x0, xToT(mx)));
+    const idx = indexAtTime(t);
+    const snapped = DATA.time[idx];
+    if (pinned != null && Math.abs(pinned - snapped) < 1e-9) pinned = null;
+    else pinned = snapped;
+    draw(); updateReadout();
+  }
+});
+
+chart.addEventListener('wheel', e => {
+  if (!DATA) return;
+  e.preventDefault();
+  const rect = chart.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const tCenter = xToT(mx);
+  const factor = e.deltaY < 0 ? 0.8 : 1.25;    // zoom in / out
+  let nx0 = tCenter - (tCenter - view.x0) * factor;
+  let nx1 = tCenter + (view.x1 - tCenter) * factor;
+  // limit min window & clamp
+  const minWin = (DATA.xmax - DATA.xmin) / 100000 + 1e-4;
+  if (nx1 - nx0 < minWin) return;
+  nx0 = Math.max(DATA.xmin, nx0);
+  nx1 = Math.min(DATA.xmax, nx1);
+  if (nx1 - nx0 >= minWin) { view.x0 = nx0; view.x1 = nx1; draw(); }
+}, { passive: false });
+
+// Drag & drop
+const drop = el('drop');
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; drop.classList.add('on'); });
+window.addEventListener('dragover', e => { e.preventDefault(); });
+window.addEventListener('dragleave', e => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove('on'); } });
+window.addEventListener('drop', e => {
+  e.preventDefault(); dragDepth = 0; drop.classList.remove('on');
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+
+window.addEventListener('resize', () => { if (DATA) resizeCanvas(); });
+</script>
+</body>
+</html>
