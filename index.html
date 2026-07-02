@@ -49,6 +49,12 @@
   button:hover, label.filebtn:hover { border-color: var(--accent-2); }
   label.filebtn.primary { background: var(--accent-2); border-color: var(--accent); }
   input[type=file] { display: none; }
+  /* Header toggle (e.g. cursor tooltip on/off) */
+  label.chk {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 13px; color: var(--muted); cursor: pointer; user-select: none;
+  }
+  label.chk input { accent-color: var(--accent); cursor: pointer; }
 
   main { flex: 1; display: flex; min-height: 0; }
 
@@ -84,6 +90,22 @@
   }
   #chartHelp { padding: 6px 12px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel); flex: none; }
 
+  /* Floating tooltip that follows the cursor over the chart */
+  #tooltip {
+    position: absolute; display: none; pointer-events: none; z-index: 10;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; font-size: 11px; color: var(--text);
+    max-height: 60%; overflow: hidden;
+    box-shadow: 0 4px 14px rgba(0,0,0,.4);
+    font-variant-numeric: tabular-nums;
+  }
+  #tooltip .tt-time { color: var(--accent); font-weight: 600; margin-bottom: 4px; }
+  #tooltip .tt-row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
+  #tooltip .tt-row .swatch { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+  #tooltip .tt-row .tt-name { color: var(--muted); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tooltip .tt-row .tt-val { margin-left: auto; font-weight: 600; }
+  #tooltip .tt-row .tt-unit { color: var(--muted); font-size: 10px; }
+
   /* Right: values at cursor */
   #readout {
     width: 280px; flex: none; background: var(--panel);
@@ -113,6 +135,9 @@
   <h1>ECU Log Viewer</h1>
   <span class="meta" id="fileMeta">No file loaded</span>
   <div class="spacer"></div>
+  <label class="chk" title="Show a tooltip of values next to the cursor">
+    <input type="checkbox" id="tooltipToggle" checked> Cursor tooltip
+  </label>
   <button id="resetZoom" title="Reset chart zoom/pan">Reset zoom</button>
   <label class="filebtn primary">Open .msl file
     <input type="file" id="fileInput" accept=".msl,.csv,.txt">
@@ -134,10 +159,11 @@
   <section id="center">
     <div id="chartWrap">
       <canvas id="chart"></canvas>
+      <div id="tooltip"></div>
       <div id="hint">Open a MegaSquirt / TunerStudio <b>.msl</b> log to begin,<br>or drag &amp; drop the file anywhere.</div>
     </div>
     <div id="chartHelp">
-      Move mouse over chart to read values · <b>Click</b> to pin a time · Scroll to zoom time axis · Drag to pan · Series are auto-scaled to fill height (actual values shown at right)
+      Move mouse over chart to read values (tooltip follows the cursor — toggle in header) · <b>Click</b> to pin a time · Scroll to zoom time axis · Drag to pan · Series are auto-scaled to fill height (actual values shown at right)
     </div>
   </section>
 
@@ -155,25 +181,69 @@
 <script>
 "use strict";
 
+/*
+ * ECU Log Viewer — offline, single-file .msl (MegaSquirt/TunerStudio) log viewer.
+ *
+ * Overview
+ * --------
+ * DATA        Parsed log. Shape: { time:[s...], cols:[Column...], n, xmin, xmax }
+ *             where Column = { name, unit, values:[...], min, max, color, selected }.
+ *             `time` is the shared X axis (seconds); each column's `values` is index-aligned to it.
+ * view        The visible time window { x0, x1 } (seconds). Pan/zoom mutate this, never DATA.
+ * pinned      A locked time (s) the readout stays on, or null. Set by clicking the chart.
+ * hoverTime   The live cursor time (s) while the mouse is over the chart, or null.
+ *
+ * Render pipeline
+ * ---------------
+ *   resizeCanvas()  -> recomputes device-pixel sizing + the `plot` rect, then calls draw()
+ *   draw()          -> clears canvas and paints grid, series, and cursor/pin line onto <canvas>
+ * The right-hand readout panel (updateReadout) and the floating cursor tooltip (updateTooltip)
+ * are HTML overlays kept in sync from the same hoverTime/pinned + indexAtTime() lookups.
+ *
+ * Coordinate transforms
+ * ---------------------
+ *   tToX(t) / xToT(x)   time (s)  <-> horizontal pixel, based on `view` and the `plot` rect
+ *   normY(col, v)       a column value -> vertical pixel, auto-scaled to the column's [min,max]
+ */
+
+// ---------- Tunable constants ----------
+const GOLDEN_ANGLE_DEG = 137.508;  // hue step that spreads series colors evenly around the wheel
+const ZOOM_IN_FACTOR = 0.8;        // window shrink per scroll-up notch (zoom in)
+const ZOOM_OUT_FACTOR = 1.25;      // window grow per scroll-down notch (zoom out)
+const DRAG_THRESHOLD_PX = 3;       // pointer travel before a mousedown counts as a drag (vs a click)
+const CURSOR_COLOR_HOVER = '#7fd0ff';  // dashed live-cursor line
+const CURSOR_COLOR_PINNED = '#ffcf4a'; // solid pinned line
+const TOOLTIP_OFFSET_PX = 14;      // gap between the cursor and the floating tooltip
+
 // ---------- State ----------
 let DATA = null; // { time:[], cols:[{name,unit,values,min,max,color,selected}], n }
 let view = { x0: 0, x1: 1 };      // visible time window
 let pinned = null;                 // pinned time (s) or null
 let hoverTime = null;              // current hover time (s)
+let showTooltip = true;            // whether the cursor tooltip is enabled (header checkbox)
 
 const el = (id) => document.getElementById(id);
 const chart = el('chart');
 const ctx = chart.getContext('2d');
+const tooltip = el('tooltip');
 
 // ---------- Color palette ----------
+/** Deterministic, well-separated color for series `i` (total is unused; kept for call-site clarity). */
 function makeColor(i, total) {
-  const hue = (i * 137.508) % 360;          // golden-angle spread
-  const sat = 65 + (i % 3) * 8;
+  const hue = (i * GOLDEN_ANGLE_DEG) % 360;  // golden-angle spread keeps adjacent series distinct
+  const sat = 65 + (i % 3) * 8;              // small sat/light variation adds extra separation
   const light = 58 + (i % 2) * 6;
   return `hsl(${hue.toFixed(1)}, ${sat}%, ${light}%)`;
 }
 
 // ---------- Parsing ----------
+/**
+ * Parse a TunerStudio/MegaSquirt .msl (tab-separated) log.
+ * Layout: some quoted metadata lines, then a tab-separated header row, then a units row,
+ * then data rows. Column 0 is Time (seconds) and becomes the shared X axis.
+ * @returns {{time:number[], cols:object[], n:number, xmin:number, xmax:number}}
+ * @throws if no numeric data rows are found.
+ */
 function parseMSL(text) {
   // Normalize newlines, drop trailing blank lines
   const rawLines = text.split(/\r\n|\r|\n/);
@@ -240,6 +310,7 @@ function parseMSL(text) {
 }
 
 // ---------- Time -> index (binary search on sorted time) ----------
+/** Return the index of the sample whose time is nearest to `t` (time[] is ascending). */
 function indexAtTime(t) {
   const time = DATA.time;
   let lo = 0, hi = time.length - 1;
@@ -271,8 +342,11 @@ function resizeCanvas() {
   draw();
 }
 
+// time (s) -> horizontal pixel within the plot rect
 function tToX(t) { return plot.x + (t - view.x0) / (view.x1 - view.x0) * plot.w; }
+// horizontal pixel -> time (s) (inverse of tToX)
 function xToT(x) { return view.x0 + (x - plot.x) / plot.w * (view.x1 - view.x0); }
+/** Map a column value to a vertical pixel, auto-scaled so [col.min, col.max] fills the plot height. */
 function normY(col, v) {
   const span = (col.max - col.min) || 1;
   const f = (v - col.min) / span;                 // 0..1
@@ -280,6 +354,7 @@ function normY(col, v) {
 }
 
 // ---------- Drawing ----------
+/** Pick a "nice" gridline step (1/2/5 × 10ⁿ) so `range` shows roughly `target` divisions. */
 function niceStep(range, target) {
   const raw = range / target;
   const mag = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -289,6 +364,7 @@ function niceStep(range, target) {
   return step * mag;
 }
 
+/** Repaint the whole chart: grid, selected series, and the cursor/pin line with per-series dots. */
 function draw() {
   ctx.clearRect(0, 0, chart.width, chart.height);
   if (!DATA) return;
@@ -353,7 +429,7 @@ function draw() {
   const ct = (pinned != null) ? pinned : hoverTime;
   if (ct != null && ct >= view.x0 && ct <= view.x1) {
     const px = tToX(ct);
-    ctx.strokeStyle = (pinned != null) ? '#ffcf4a' : '#7fd0ff';
+    ctx.strokeStyle = (pinned != null) ? CURSOR_COLOR_PINNED : CURSOR_COLOR_HOVER;
     ctx.lineWidth = 1;
     ctx.setLineDash(pinned != null ? [] : [4, 3]);
     ctx.beginPath(); ctx.moveTo(px, y); ctx.lineTo(px, y + h); ctx.stroke();
@@ -419,6 +495,49 @@ function formatVal(v) {
   if (a >= 100) return v.toFixed(1);
   if (a >= 1) return v.toFixed(2);
   return v.toFixed(3);
+}
+
+// ---------- Cursor tooltip ----------
+function hideTooltip() { tooltip.style.display = 'none'; }
+
+/**
+ * Position and fill the floating tooltip next to the cursor, listing the value of every
+ * selected series at the hovered timestamp. Tracks the live `hoverTime` (not the pin).
+ * @param {number} clientX @param {number} clientY  Mouse position in viewport coordinates.
+ */
+function updateTooltip(clientX, clientY) {
+  // Only shown for a live hover; hide otherwise.
+  if (!DATA || !showTooltip || dragging || hoverTime == null) { hideTooltip(); return; }
+
+  const idx = indexAtTime(hoverTime);
+  let html = `<div class="tt-time">t = ${DATA.time[idx].toFixed(3)} s</div>`;
+  for (const col of DATA.cols) {
+    if (!col.selected) continue;
+    const v = col.values[idx];
+    const val = isFinite(v) ? formatVal(v) : '—';
+    html += `<div class="tt-row">`
+      + `<span class="swatch" style="background:${col.color}"></span>`
+      + `<span class="tt-name">${escapeHtml(col.name)}</span>`
+      + `<span class="tt-val" style="color:${col.color}">${val}</span>`
+      + `<span class="tt-unit">${escapeHtml(col.unit)}</span>`
+      + `</div>`;
+  }
+  tooltip.innerHTML = html;
+  tooltip.style.display = 'block';
+
+  // Position within #chartWrap (the tooltip's offset parent). Default to the cursor's
+  // lower-right; flip left / clamp so the box never leaves the chart area.
+  const wrap = el('chartWrap');
+  const wrapRect = wrap.getBoundingClientRect();
+  let left = clientX - wrapRect.left + TOOLTIP_OFFSET_PX;
+  let top = clientY - wrapRect.top + TOOLTIP_OFFSET_PX;
+  const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+  if (left + tw > wrapRect.width) left = clientX - wrapRect.left - TOOLTIP_OFFSET_PX - tw; // flip left
+  if (top + th > wrapRect.height) top = wrapRect.height - th;                              // clamp bottom
+  left = Math.max(0, left);
+  top = Math.max(0, top);
+  tooltip.style.left = left + 'px';
+  tooltip.style.top = top + 'px';
 }
 
 // ---------- Parameter list (sidebar) ----------
@@ -514,8 +633,14 @@ el('resetZoom').addEventListener('click', () => {
   if (!DATA) return;
   view.x0 = DATA.xmin; view.x1 = DATA.xmax; draw();
 });
+el('tooltipToggle').addEventListener('change', e => {
+  showTooltip = e.target.checked;
+  if (!showTooltip) hideTooltip();   // hide immediately when disabled
+});
 
-// Chart mouse interaction
+// Chart mouse interaction.
+// Pan state: while `dragging`, the view is scrolled; `dragMoved` distinguishes a pan from a click
+// (a mousedown+mouseup that never crossed DRAG_THRESHOLD_PX is treated as a click -> pin/unpin).
 let dragging = false, dragStartX = 0, dragMoved = false, viewAtDragStart = null;
 
 chart.addEventListener('mousemove', e => {
@@ -523,7 +648,7 @@ chart.addEventListener('mousemove', e => {
   const rect = chart.getBoundingClientRect();
   const mx = e.clientX - rect.left;
   if (dragging) {
-    if (Math.abs(mx - dragStartX) > 3) dragMoved = true;
+    if (Math.abs(mx - dragStartX) > DRAG_THRESHOLD_PX) dragMoved = true;
     const dt = (dragStartX - mx) / plot.w * (viewAtDragStart.x1 - viewAtDragStart.x0);
     let nx0 = viewAtDragStart.x0 + dt, nx1 = viewAtDragStart.x1 + dt;
     // clamp to data range
@@ -531,17 +656,18 @@ chart.addEventListener('mousemove', e => {
     if (nx1 > DATA.xmax) { nx0 -= nx1 - DATA.xmax; nx1 = DATA.xmax; }
     view.x0 = Math.max(DATA.xmin, nx0); view.x1 = Math.min(DATA.xmax, nx1);
     draw();
+    hideTooltip();   // don't obscure the chart while panning
     return;
   }
   hoverTime = xToT(mx);
   if (hoverTime < view.x0) hoverTime = view.x0;
   if (hoverTime > view.x1) hoverTime = view.x1;
-  draw(); updateReadout();
+  draw(); updateReadout(); updateTooltip(e.clientX, e.clientY);
 });
 
 chart.addEventListener('mouseleave', () => {
   if (dragging) return;
-  hoverTime = null; draw(); updateReadout();
+  hoverTime = null; draw(); updateReadout(); hideTooltip();
 });
 
 chart.addEventListener('mousedown', e => {
@@ -576,7 +702,7 @@ chart.addEventListener('wheel', e => {
   const rect = chart.getBoundingClientRect();
   const mx = e.clientX - rect.left;
   const tCenter = xToT(mx);
-  const factor = e.deltaY < 0 ? 0.8 : 1.25;    // zoom in / out
+  const factor = e.deltaY < 0 ? ZOOM_IN_FACTOR : ZOOM_OUT_FACTOR;  // scroll up = in, down = out
   let nx0 = tCenter - (tCenter - view.x0) * factor;
   let nx1 = tCenter + (view.x1 - tCenter) * factor;
   // limit min window & clamp
